@@ -555,6 +555,76 @@ def 摘要指標(表, 區名):
     solara.HTML(tag="div", unsafe_innerHTML='<div style="display:flex;flex-wrap:wrap">' + "".join(卡片們) + "</div>")
 
 
+def 計算各區即時指標(表):
+    """即時版的各區統計（HW5 的 計算指標() 讀 CSV 欄位，即時資料的欄位不同，所以另外寫）。
+
+    每個行政區各呼叫一次 計算即時指標()，和摘要卡片用同一個函式，兩邊的算法一定一致。
+    分母都是各區的營運中站數（不含暫停營運）。依空車比例由高到低排序。
+    """
+    列們 = []
+    for 區名, 該區 in 表.groupby("行政區"):
+        指標 = 計算即時指標(該區)
+        營運中 = 指標["營運中站數"]
+        列們.append({
+            "行政區": 區名,
+            "營運中站數": 營運中,
+            "空車站數": 指標["空車站數"],
+            "空車比例": 指標["空車站數"] / 營運中 if 營運中 > 0 else None,
+            "滿站站數": 指標["滿站站數"],
+            "滿站比例": 指標["滿站站數"] / 營運中 if 營運中 > 0 else None,
+            "權重有車率": 指標["權重有車率"],
+        })
+    各區 = pd.DataFrame(列們)
+    return 各區.sort_values("空車比例", ascending=False).reset_index(drop=True)
+
+
+def 轉成百分比表(各區):
+    """表格顯示用：三個比例欄位轉成「12.3%」的文字（圖表仍用原本的數值）。"""
+    顯示 = 各區.copy()
+    for 欄 in ["空車比例", "滿站比例", "權重有車率"]:
+        顯示[欄] = 顯示[欄].map(lambda x: "—" if pd.isna(x) else f"{x:.1%}")
+    return 顯示
+
+
+def 點擊即時長條(資料):
+    """點某一區的長條，就切換到那一區（地圖、卡片跟著變）。設定的是即時行政區，不影響歷史分頁。"""
+    # 橫向長條圖的行政區名稱在 Y 軸，所以讀 ys。
+    點到的區們 = 資料["points"]["ys"]
+    if 點到的區們:
+        即時行政區.value = 點到的區們[0]
+
+
+@solara.component
+def 即時各區畫面(表):
+    """選「全部」時，地圖下方比較各區的空車比例：長條圖＋統計表。"""
+    各區 = 計算各區即時指標(表)
+
+    圖 = px.bar(
+        各區,
+        x="空車比例",
+        y="行政區",
+        orientation="h",
+        labels={"行政區": "", "空車比例": "空車比例"},
+        color_discrete_sequence=[狀態樣式["空車"]["fillColor"]],  # 和地圖上的空車同色
+    )
+    # 以下設定沿用 HW5 調好的做法：每區 30 px 高、手機上留白縮小。
+    圖.update_layout(
+        yaxis={"categoryorder": "total ascending"},
+        xaxis_tickformat=".0%",
+        height=80 + 30 * len(各區),
+        margin={"l": 10, "r": 10, "t": 10, "b": 40},
+    )
+    # 說明放在圖外面：Plotly 的標題不會換行，手機上會被切掉。
+    solara.Markdown("### 各區空車比例\n空車比例＝空車站數 ÷ 各區營運中站數（不含暫停營運）。"
+                    "點某一區的長條，可以切換到該區。")
+    with solara.Column(classes=["plot-box"]):
+        solara.FigurePlotly(圖, on_click=點擊即時長條)
+        重新量寬度()
+
+    with solara.Column(classes=["table-box"]):
+        solara.DataFrame(轉成百分比表(各區))
+
+
 @solara.component
 def 即時監控分頁():
     """TDX 即時資料：摘要指標＋狀態地圖（資料時間、自動更新等之後再加）。"""
@@ -584,6 +654,10 @@ def 即時監控分頁():
 
     摘要指標(顯示的站, 即時行政區.value)
     即時地圖(顯示的站, 結果["資料時間"], 即時行政區.value)
+
+    # 各區比較只在選「全部」時顯示（用沒有篩選過的全部站點）。
+    if 即時行政區.value == "全部":
+        即時各區畫面(表)
 
 
 @solara.component
