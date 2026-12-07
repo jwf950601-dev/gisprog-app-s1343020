@@ -13,6 +13,7 @@ from pathlib import Path
 
 import folium
 import geopandas as gpd
+import ipyleaflet
 import leafmap.foliumap as leafmap
 import pandas as pd
 import plotly.express as px
@@ -73,12 +74,25 @@ df["時段名稱"] = df["時段"].map(時段說明)
 }
 未對應文字 = "未對應行政區"
 
+# 即時地圖的站點樣式：色盲友善的 Okabe-Ito 色盤，再用「大小」與「空心／實心」當第二種辨識方式。
+# 空車、滿站是使用者最需要知道的，畫大、加黑色粗框；正常站占九成以上，畫小、半透明當背景；
+# 暫停營運畫成空心圓，就算分不出顏色也看得出來。
+# 字典的順序就是畫的順序：後畫的在上面，所以空車放最後，不會被其他站蓋住。
+狀態樣式 = {
+    "正常": {"fillColor": "#009E73", "fillOpacity": 0.5, "radius": 4, "color": "#009E73", "weight": 0.5},
+    "暫停營運": {"fillOpacity": 0, "radius": 6, "color": "#999999", "weight": 2},
+    "滿站": {"fillColor": "#0072B2", "fillOpacity": 0.9, "radius": 7, "color": "#000000", "weight": 2.5},
+    "空車": {"fillColor": "#D55E00", "fillOpacity": 0.9, "radius": 9, "color": "#000000", "weight": 2.5},
+}
+臺北市中心 = (25.06, 121.55)
+
 # reactive：值改變時，用到它的元件會自動重新執行。
 # 放在元件外面，Page、全部畫面、單區畫面都讀得到同一個值。
 門檻 = solara.reactive(0)
 時段 = solara.reactive(時段們[0])
 行政區 = solara.reactive("全部")
 顯示全部 = solara.reactive(False)  # 選「全部」時，地圖要不要畫全部站點（預設關閉，手機較順）
+目前分頁 = solara.reactive(0)  # 0＝即時監控，1＝9/29 歷史快照
 
 # 手機版面：避免頁面被撐得比螢幕寬。
 # 實測（手機模擬，螢幕 394 px）頁面被撐到 700 px，源頭是 Plotly 圖：它一開始量不到寬度，
@@ -359,9 +373,79 @@ def 加上行政區(表):
     return 表
 
 
+def 轉成即時GeoJSON(表):
+    """把 TDX 的站點表轉成 GeoJSON（座標順序是 [經度, 緯度]）。properties 放點擊時要顯示的欄位。"""
+    features = []
+    for _, 列 in 表.iterrows():
+        features.append({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [float(列["經度"]), float(列["緯度"])]},
+            "properties": {
+                "StationUID": 列["StationUID"],
+                "站名": 列["站名"],
+                "行政區": 列["行政區"],
+                "狀態": 列["狀態"],
+                # 可空整數的空值（pd.NA）不能轉成 JSON，先換成 None
+                "可借車": None if pd.isna(列["可借車"]) else int(列["可借車"]),
+                "可還空位": None if pd.isna(列["可還空位"]) else int(列["可還空位"]),
+            },
+        })
+    return {"type": "FeatureCollection", "features": features}
+
+
+def 建立即時地圖():
+    """建立 ipyleaflet 地圖：底圖＋四種狀態各一個圖層（先放空的，資料之後再換進去）。
+
+    回傳 (地圖, 圖層們)，圖層們是 {狀態: GeoJSON 圖層}。
+    """
+    地圖 = ipyleaflet.Map(center=臺北市中心, zoom=12, max_zoom=18, basemap=ipyleaflet.TileLayer(url=NLSC_URL, attribution=NLSC_ATT))
+    地圖.layout.height = 地圖高度
+    圖層們 = {}
+    for 狀態, 樣式 in 狀態樣式.items():
+        空的 = {"type": "FeatureCollection", "features": []}
+        圖層 = ipyleaflet.GeoJSON(data=空的, point_style=樣式, name=狀態)
+        地圖.add(圖層)
+        圖層們[狀態] = 圖層
+    return 地圖, 圖層們
+
+
+def 圖例HTML(表):
+    """地圖下方的圖例：用和地圖一樣的大小、顏色、空心／實心畫出圓點，並寫出文字與站數。
+
+    ipyleaflet 內建的圖例只能表示顏色，表示不了大小和空心，所以自己用 SVG 畫。
+    """
+    站數 = 表["狀態"].value_counts()
+    項目們 = []
+    for 狀態 in ["空車", "滿站", "正常", "暫停營運"]:
+        樣式 = 狀態樣式[狀態]
+        r = 樣式["radius"]
+        填色 = 樣式.get("fillColor", "none")
+        圓 = (f'<svg width="22" height="22"><circle cx="11" cy="11" r="{r}" fill="{填色}" '
+             f'fill-opacity="{樣式["fillOpacity"]}" stroke="{樣式["color"]}" stroke-width="{樣式["weight"]}"/></svg>')
+        項目們.append(f'<span style="display:inline-flex;align-items:center;margin-right:12px;white-space:nowrap">'
+                    f'{圓}{狀態} {站數.get(狀態, 0)} 站</span>')
+    return '<div style="display:flex;flex-wrap:wrap">' + "".join(項目們) + "</div>"
+
+
+@solara.component
+def 即時地圖(表, 資料時間):
+    """即時站點地圖。地圖只建一次；資料時間改變時，只把新資料換進各圖層，縮放與位置不會被重設。"""
+    地圖, 圖層們 = solara.use_memo(建立即時地圖, dependencies=[])
+
+    def 換上新資料():
+        for 狀態, 圖層 in 圖層們.items():
+            圖層.data = 轉成即時GeoJSON(表[表["狀態"] == 狀態])
+
+    solara.use_effect(換上新資料, dependencies=[資料時間])
+
+    solara.Column(children=[地圖])  # 把建好的 ipyleaflet 地圖放進版面
+    solara.HTML(tag="div", unsafe_innerHTML=圖例HTML(表))
+    solara.Markdown("<small>大圓＝空車、中圓＝滿站、小圓＝正常、空心圓＝暫停營運。</small>")
+
+
 @solara.component
 def 即時監控分頁():
-    """TDX 即時資料（暫時版：先確認資料與行政區對照接得通，之後再改成地圖與指標）。"""
+    """TDX 即時資料：狀態地圖（摘要指標、資料時間等之後再加）。"""
     結果 = tdx.取得即時資料(縣市)
     表 = 加上行政區(結果["表"])
 
@@ -378,13 +462,7 @@ def 即時監控分頁():
         f"- 即時資料有、站點資料沒有座標（不列入）：{結果['沒有座標']} 站"
     )
 
-    各區站數 = 表["行政區"].value_counts().rename_axis("行政區").reset_index(name="站數")
-    各狀態站數 = 表["狀態"].value_counts().rename_axis("狀態").reset_index(name="站數")
-    with solara.Columns([1, 1]):
-        with solara.Column(classes=["table-box"]):
-            solara.DataFrame(各區站數)
-        with solara.Column(classes=["table-box"]):
-            solara.DataFrame(各狀態站數)
+    即時地圖(表, 結果["資料時間"])
 
 
 @solara.component
@@ -431,9 +509,13 @@ def Page():
     solara.Markdown("# 臺北 YouBike 即時監控")
     solara.Style(手機版CSS)
 
-    # lazy=True：只畫目前選的分頁，沒打開的分頁不會執行，也不會拖慢另一頁。
-    with solara.lab.Tabs(lazy=True):
-        with solara.lab.Tab("即時監控"):
-            即時監控分頁()
-        with solara.lab.Tab("9/29 歷史快照"):
-            歷史快照分頁()
+    # Tabs 只顯示分頁標籤，內容放在 Tabs 外面，依「目前分頁」決定畫哪一頁。
+    # 原因：ipyvuetify 3 會把放在 Tabs 裡的內容塞進標籤列（固定高度），內容被裁掉，畫面只剩標籤。
+    # 用 if 判斷，也代表沒打開的分頁不會執行，不會拖慢另一頁。
+    with solara.lab.Tabs(value=目前分頁):
+        solara.lab.Tab("即時監控")
+        solara.lab.Tab("9/29 歷史快照")
+    if 目前分頁.value == 0:
+        即時監控分頁()
+    else:
+        歷史快照分頁()

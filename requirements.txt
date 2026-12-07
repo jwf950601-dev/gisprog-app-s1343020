@@ -7,3 +7,4 @@ leafmap==0.63.1
 folium==0.20.0
 requests==2.34.2
 geopandas==1.2.1
+ipyleaflet==0.20.0
