@@ -1,4 +1,8 @@
-"""臺北 YouBike 空站觀察：115-1 地理資訊系統運用程式的 App 範本。
+"""臺北 YouBike 即時監控（HW12，由 HW5 的空站觀察 App 升級）。
+
+分兩個分頁：
+- 即時監控：TDX 公共自行車即時資料（開發時讀 data/snapshot/ 的快照，不會扣點）
+- 9/29 歷史快照：HW5 原本的畫面
 
 執行方式：在終端機輸入 solara run app.py
 """
@@ -8,12 +12,18 @@
 from pathlib import Path
 
 import folium
+import geopandas as gpd
 import leafmap.foliumap as leafmap
 import pandas as pd
 import plotly.express as px
 import solara
+import solara.lab
+
+import tdx
 
 DATA_PATH = Path(__file__).parent / "data" / "my_youbike_w3.csv"
+GPKG_PATH = Path(__file__).parent / "data" / "w9_taipei_terrain.gpkg"
+縣市 = "Taipei"  # TDX 的縣市代碼
 
 # 底圖：內政部國土測繪中心「臺灣通用電子地圖」，不需要金鑰。
 # OSM 官方圖磚在 Codespaces 會被擋（瀏覽器沒送 Referer），CARTO 點陣圖磚需要金鑰，所以不用。
@@ -48,6 +58,20 @@ df["時段名稱"] = df["時段"].map(時段說明)
 
 時段們 = sorted(df["時段名稱"].unique())
 行政區們 = sorted(df["sarea"].unique())
+
+# 即時監控用的行政區對照表：TDX 的資料沒有行政區欄位，用 HW9 的站點 GPKG 對照。
+# 只需要 StationUID 與鄉鎮市區兩欄，ignore_geometry=True 不讀座標，讀得比較快。
+行政區對照 = gpd.read_file(GPKG_PATH, layer="stations", ignore_geometry=True)
+行政區對照 = 行政區對照[["StationUID", "鄉鎮市區"]]
+
+# HW9 之後新設、GPKG 裡沒有的站，手動補上行政區。
+# 依據：在 YouBike 站點地圖查到的座標與 TDX 一致；最近的 GPKG 站點分別在大安區（0.04 km）、內湖區（0.15 km）。
+# 羅斯福路三段284巷口靠近大安區與中正區的交界，判斷依據只有鄰近站點，不是行政區界線。
+補充行政區 = {
+    "TPE500106148": "大安區",  # 羅斯福路三段284巷口
+    "TPE500108244": "內湖區",  # 文德路210巷30弄
+}
+未對應文字 = "未對應行政區"
 
 # reactive：值改變時，用到它的元件會自動重新執行。
 # 放在元件外面，Page、全部畫面、單區畫面都讀得到同一個值。
@@ -323,14 +347,53 @@ def 站點清單(區名):
         solara.DataFrame(整理站點清單(該區當時), items_per_page=10)
 
 
+def 加上行政區(表):
+    """替 TDX 的站點表加上「行政區」欄位。
+
+    先用 HW9 的 GPKG 對照，再用 補充行政區 補上新設站；兩者都沒有的站標成「未對應行政區」。
+    """
+    表 = 表.merge(行政區對照, on="StationUID", how="left")
+    表 = 表.rename(columns={"鄉鎮市區": "行政區"})
+    表["行政區"] = 表["行政區"].fillna(表["StationUID"].map(補充行政區))
+    表["行政區"] = 表["行政區"].fillna(未對應文字)
+    return 表
+
+
 @solara.component
-def Page():
-    solara.Title("YouBike 空站觀察")
-    solara.Markdown("# 臺北 YouBike 各區空站比例")
+def 即時監控分頁():
+    """TDX 即時資料（暫時版：先確認資料與行政區對照接得通，之後再改成地圖與指標）。"""
+    結果 = tdx.取得即時資料(縣市)
+    表 = 加上行政區(結果["表"])
+
+    if 結果["抓取時間"] is None:
+        solara.Warning("目前顯示的是快照（開發模式或 API 尚未成功），不是即時資料。")
+    else:
+        solara.Info(f"即時資料，抓取時間 {結果['抓取時間']:%Y-%m-%d %H:%M}")
+
+    未對應站數 = int((表["行政區"] == 未對應文字).sum())
+    solara.Markdown(
+        f"- 站數：{len(表)}\n"
+        f"- 資料時間（TDX UpdateTime）：{結果['資料時間']:%Y-%m-%d %H:%M}\n"
+        f"- 未對應行政區：{未對應站數} 站\n"
+        f"- 即時資料有、站點資料沒有座標（不列入）：{結果['沒有座標']} 站"
+    )
+
+    各區站數 = 表["行政區"].value_counts().rename_axis("行政區").reset_index(name="站數")
+    各狀態站數 = 表["狀態"].value_counts().rename_axis("狀態").reset_index(name="站數")
+    with solara.Columns([1, 1]):
+        with solara.Column(classes=["table-box"]):
+            solara.DataFrame(各區站數)
+        with solara.Column(classes=["table-box"]):
+            solara.DataFrame(各狀態站數)
+
+
+@solara.component
+def 歷史快照分頁():
+    """HW5 原本的畫面：2026-09-29 三個時段的快照。"""
+    solara.Markdown("### 9/29 歷史快照（HW5）\n這個分頁是 2026-09-29 的三個時段快照，**不是即時資料**。")
 
     # 電腦（中等寬度以上）：左 5 格放控制項與地圖、右 7 格放圖表與表格；
     # 手機：每欄都占滿 12 格，自動變成上下排列（篩選 → 地圖 → 圖表 → 表格）。
-    solara.Style(手機版CSS)
     # min-width: 0：欄位預設會被裡面最寬的內容撐開，設成 0 才會乖乖縮到螢幕寬度。
     欄位樣式 = {"min-width": "0", "max-width": "100%"}
     with solara.ColumnsResponsive(default=12, medium=[5, 7]):
@@ -353,8 +416,24 @@ def Page():
         "- 資料時間：2026-09-29（二）02:21（深夜）、09:40（上午）、12:41（中午）三個時段的快照。\n"
         "- 只計入營運中的站（暫停營運的 27 站不列入）。\n"
         "- 臺大公館校區為資料原始分區，跨大安、中正區，未併入行政區。\n"
+        "- 這個分頁的行政區是原始資料的 sarea（含臺大公館校區）；「即時監控」分頁的行政區來自 HW9 的站點對照表"
+        "（12 區，臺大公館校區的站分到大安區與中正區），兩者不同。\n"
         "- 底圖：內政部國土測繪中心「臺灣通用電子地圖」。\n"
         "- 地圖分級：0 台（空站）單獨一級；其餘依三個時段合併後、可借車數大於 0 的站點的"
         "第 25、50、75 百分位數（4、8、15 台）切成 1–4、5–8、9–15、16 以上四級。"
         "分級固定，不隨空站門檻改變。"
     )
+
+
+@solara.component
+def Page():
+    solara.Title("YouBike 即時監控")
+    solara.Markdown("# 臺北 YouBike 即時監控")
+    solara.Style(手機版CSS)
+
+    # lazy=True：只畫目前選的分頁，沒打開的分頁不會執行，也不會拖慢另一頁。
+    with solara.lab.Tabs(lazy=True):
+        with solara.lab.Tab("即時監控"):
+            即時監控分頁()
+        with solara.lab.Tab("9/29 歷史快照"):
+            歷史快照分頁()
