@@ -9,11 +9,13 @@
 
 # pyright: reportMissingImports=false
 # pyright: reportMissingModuleSource=false
+import html
 from pathlib import Path
 
 import folium
 import geopandas as gpd
 import ipyleaflet
+import ipywidgets
 import leafmap.foliumap as leafmap
 import pandas as pd
 import plotly.express as px
@@ -93,6 +95,7 @@ df["時段名稱"] = df["時段"].map(時段說明)
 行政區 = solara.reactive("全部")
 顯示全部 = solara.reactive(False)  # 選「全部」時，地圖要不要畫全部站點（預設關閉，手機較順）
 目前分頁 = solara.reactive(0)  # 0＝即時監控，1＝9/29 歷史快照
+即時行政區 = solara.reactive("全部")  # 即時監控分頁的行政區選單；和歷史分頁的「行政區」分開，切換分頁不互相影響
 
 # 手機版面：避免頁面被撐得比螢幕寬。
 # 實測（手機模擬，螢幕 394 px）頁面被撐到 700 px，源頭是 Plotly 圖：它一開始量不到寬度，
@@ -398,15 +401,54 @@ def 建立即時地圖():
 
     回傳 (地圖, 圖層們)，圖層們是 {狀態: GeoJSON 圖層}。
     """
-    地圖 = ipyleaflet.Map(center=臺北市中心, zoom=12, max_zoom=18, basemap=ipyleaflet.TileLayer(url=NLSC_URL, attribution=NLSC_ATT))
+    底圖 = ipyleaflet.TileLayer(url=NLSC_URL, attribution=NLSC_ATT)
+    # scroll_wheel_zoom：ipyleaflet 預設關閉滑鼠滾輪縮放（為了 Jupyter 捲動頁面時不被地圖攔截），
+    # 這裡打開，和 folium、Google Maps 的操作習慣一致。手機的兩指縮放（touch_zoom）預設就是開的。
+    地圖 = ipyleaflet.Map(center=臺北市中心, zoom=12, max_zoom=18, basemap=底圖, scroll_wheel_zoom=True)
     地圖.layout.height = 地圖高度
+
+    # 點擊站點時的資訊框：開在站點旁邊（Popup），不是放在地圖角落。整張地圖共用一個，點別站時換內容和位置。
+    資訊內容 = ipywidgets.HTML()
+    資訊框 = ipyleaflet.Popup(child=資訊內容, close_button=True, auto_close=False)
+
+    def 點擊站點(feature, **其他):
+        """點到某一站：把資訊框移到這一站並換上它的資料。"""
+        經度, 緯度 = feature["geometry"]["coordinates"]
+        資訊內容.value = 站點資訊HTML(feature["properties"])
+        if 資訊框 in 地圖.layers:
+            地圖.remove(資訊框)  # 先拿掉再加回去，資訊框才會在新位置重新打開
+        資訊框.location = (緯度, 經度)
+        地圖.add(資訊框)
+
     圖層們 = {}
     for 狀態, 樣式 in 狀態樣式.items():
         空的 = {"type": "FeatureCollection", "features": []}
         圖層 = ipyleaflet.GeoJSON(data=空的, point_style=樣式, name=狀態)
+        圖層.on_click(點擊站點)
         地圖.add(圖層)
         圖層們[狀態] = 圖層
     return 地圖, 圖層們
+
+
+def 站點資訊HTML(屬性):
+    """點擊站點時顯示的文字。站名用 html.escape，避免站名裡的特殊符號弄亂版面。"""
+    可借 = "無資料" if 屬性["可借車"] is None else f"{屬性['可借車']} 輛"
+    可還 = "無資料" if 屬性["可還空位"] is None else f"{屬性['可還空位']} 格"
+    return (f"<b>{html.escape(屬性['站名'])}</b><br>"
+            f"{屬性['行政區']}｜{屬性['狀態']}<br>"
+            f"可借車：{可借}<br>可還空位：{可還}")
+
+
+def 範圍(表):
+    """站點表的經緯度範圍，格式是 fit_bounds 要的 [[南, 西], [北, 東]]。
+
+    前後各加 0.003 度（約 300 公尺）的邊，邊緣的站才不會貼在地圖邊上。
+    """
+    邊 = 0.003
+    return [
+        [float(表["緯度"].min()) - 邊, float(表["經度"].min()) - 邊],
+        [float(表["緯度"].max()) + 邊, float(表["經度"].max()) + 邊],
+    ]
 
 
 def 圖例HTML(表):
@@ -428,24 +470,94 @@ def 圖例HTML(表):
 
 
 @solara.component
-def 即時地圖(表, 資料時間):
-    """即時站點地圖。地圖只建一次；資料時間改變時，只把新資料換進各圖層，縮放與位置不會被重設。"""
+def 即時地圖(表, 資料時間, 區名):
+    """即時站點地圖。地圖只建一次，之後只換圖層的資料，不重建地圖。
+
+    - 資料時間或行政區改變：把新資料換進各圖層。
+    - 只有行政區改變：地圖移到該區（資料自動更新時不移動，使用者看到的範圍不會被打斷）。
+    """
     地圖, 圖層們 = solara.use_memo(建立即時地圖, dependencies=[])
 
     def 換上新資料():
         for 狀態, 圖層 in 圖層們.items():
             圖層.data = 轉成即時GeoJSON(表[表["狀態"] == 狀態])
 
-    solara.use_effect(換上新資料, dependencies=[資料時間])
+    def 移到該區():
+        for 圖層 in list(地圖.layers):
+            if isinstance(圖層, ipyleaflet.Popup):
+                地圖.remove(圖層)  # 換區時關掉資訊框，避免它指著已經不顯示的站
+        if 區名 == "全部":
+            地圖.center = 臺北市中心
+            地圖.zoom = 12
+        elif len(表) > 0:
+            地圖.fit_bounds(範圍(表))
+
+    solara.use_effect(換上新資料, dependencies=[資料時間, 區名])
+    solara.use_effect(移到該區, dependencies=[區名])
 
     solara.Column(children=[地圖])  # 把建好的 ipyleaflet 地圖放進版面
     solara.HTML(tag="div", unsafe_innerHTML=圖例HTML(表))
     solara.Markdown("<small>大圓＝空車、中圓＝滿站、小圓＝正常、空心圓＝暫停營運。</small>")
 
 
+def 計算即時指標(表):
+    """計算三個摘要指標。分母都是「營運中的站」：暫停營運的站借不到也還不了，算進分母會讓比例看起來偏低。
+
+    權重有車率（沿用 HW5）＝ Σ可借車 ÷ Σ(可借車＋可還空位)，等於用每站的可用格位數加權平均有車率。
+    可借車或可還空位缺值的站，sum() 會自動略過（不是當成 0）。
+    """
+    營運中 = 表[表["狀態"] != "暫停營運"]
+    可借總數 = int(營運中["可借車"].sum())
+    可還總數 = int(營運中["可還空位"].sum())
+    可用格位 = 可借總數 + 可還總數
+    return {
+        "營運中站數": len(營運中),
+        "暫停營運站數": len(表) - len(營運中),
+        "空車站數": int((營運中["狀態"] == "空車").sum()),
+        "滿站站數": int((營運中["狀態"] == "滿站").sum()),
+        "可借總數": 可借總數,
+        "可用格位": 可用格位,
+        "權重有車率": 可借總數 / 可用格位 if 可用格位 > 0 else None,
+    }
+
+
+def 卡片HTML(標題, 數值, 說明):
+    """一張指標卡片：標題、大字數值、小字說明（分母寫在說明裡）。"""
+    return (
+        '<div style="flex:1 1 150px;border:1px solid #ccc;border-radius:8px;padding:8px 12px;margin:4px">'
+        f'<div style="font-size:14px;color:#555">{標題}</div>'
+        f'<div style="font-size:24px;font-weight:bold">{數值}</div>'
+        f'<div style="font-size:12px;color:#666">{說明}</div>'
+        "</div>"
+    )
+
+
+def 比例文字(分子, 分母):
+    """分母是 0 時顯示「—」，避免除以 0。"""
+    return "—" if 分母 == 0 else f"{分子 / 分母:.1%}"
+
+
+@solara.component
+def 摘要指標(表, 區名):
+    """地圖上方的三張指標卡片，跟著行政區選單改變。手機上卡片會自動換行。"""
+    指標 = 計算即時指標(表)
+    營運中 = 指標["營運中站數"]
+    範圍文字 = "臺北市" if 區名 == "全部" else 區名
+    分母說明 = f"分母：{範圍文字}營運中 {營運中} 站（不含暫停營運 {指標['暫停營運站數']} 站）"
+
+    有車率 = "—" if 指標["權重有車率"] is None else f"{指標['權重有車率']:.1%}"
+    卡片們 = [
+        卡片HTML("空車站", f"{指標['空車站數']} 站（{比例文字(指標['空車站數'], 營運中)}）", 分母說明),
+        卡片HTML("滿站", f"{指標['滿站站數']} 站（{比例文字(指標['滿站站數'], 營運中)}）", 分母說明),
+        卡片HTML("權重有車率", 有車率,
+                f"可借車 {指標['可借總數']} 輛 ÷ 可用格位 {指標['可用格位']} 格（可借＋可還，只算營運中的站）"),
+    ]
+    solara.HTML(tag="div", unsafe_innerHTML='<div style="display:flex;flex-wrap:wrap">' + "".join(卡片們) + "</div>")
+
+
 @solara.component
 def 即時監控分頁():
-    """TDX 即時資料：狀態地圖（摘要指標、資料時間等之後再加）。"""
+    """TDX 即時資料：摘要指標＋狀態地圖（資料時間、自動更新等之後再加）。"""
     結果 = tdx.取得即時資料(縣市)
     表 = 加上行政區(結果["表"])
 
@@ -462,7 +574,16 @@ def 即時監控分頁():
         f"- 即時資料有、站點資料沒有座標（不列入）：{結果['沒有座標']} 站"
     )
 
-    即時地圖(表, 結果["資料時間"])
+    # 行政區選單：選某一區時，地圖只顯示該區的站並移過去。
+    區們 = ["全部"] + sorted(表["行政區"].unique())
+    solara.Select("選擇行政區", values=區們, value=即時行政區)
+    if 即時行政區.value == "全部":
+        顯示的站 = 表
+    else:
+        顯示的站 = 表[表["行政區"] == 即時行政區.value]
+
+    摘要指標(顯示的站, 即時行政區.value)
+    即時地圖(顯示的站, 結果["資料時間"], 即時行政區.value)
 
 
 @solara.component
