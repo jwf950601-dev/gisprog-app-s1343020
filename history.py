@@ -27,6 +27,7 @@ SELECT timezone('Asia/Taipei', k.抓取時間)            AS 抓取時間,  -- �
        k.StationUID,
        replace(n.站點名稱, 'YouBike2.0_', '')          AS 站名,
        n.鄉鎮市區,
+       coalesce(k.AvailableRentBikes, 0)              AS 可借車,    -- HW14 新增：保留台數，歷史頁才能讓使用者自己選空車門檻
        coalesce(k.AvailableRentBikes, 0) = 0          AS 空車       -- 和 W12 一樣：Moovo 可借車為 0 時沒有這個欄位
 FROM read_parquet('{快照檔}') k
 JOIN read_parquet('{站點鄉鎮檔}') n ON k.StationUID = n.StationUID
@@ -79,20 +80,26 @@ def 各區排行(最少站數):
     )
 
 
-def 鄉鎮小時(鄉鎮):
-    """一個鄉鎮市區各小時的空車比例，並列出全縣市的比例對照。鄉鎮由使用者選，用 ? 傳。"""
+def 鄉鎮小時(鄉鎮, 門檻=0):
+    """一個鄉鎮市區各小時的空車比例，並列出全縣市的比例對照。
+
+    HW14 的改動：
+    - 多一個「門檻」：可借車 ≤ 門檻 就算空車。門檻 = 0 時和 HW13 notebook 的定義一樣（可借車 = 0）。
+    - 比例取到小數 4 位，和 HW13 notebook 一樣，才能逐格比對。
+    鄉鎮與門檻都由使用者選，一律用 ? 傳；? 的順序就是參數清單的順序（門檻、門檻、鄉鎮）。
+    """
     return _查詢(
         """
         WITH 全縣市 AS (
-            SELECT hour(抓取時間) AS 小時, round(count(*) FILTER (WHERE 空車) / count(*), 3) AS 全縣市比例
+            SELECT hour(抓取時間) AS 小時, round(count(*) FILTER (WHERE 可借車 <= ?) / count(*), 4) AS 全縣市比例
             FROM 歷史
             GROUP BY ALL
         )
         SELECT hour(h.抓取時間)                         AS 小時,
                count(DISTINCT h.抓取時間)               AS 快照數,
                count(*)                                AS 站次,
-               count(*) FILTER (WHERE h.空車)          AS 空車站次,
-               round(空車站次 / 站次, 3)                AS 空車比例,
+               count(*) FILTER (WHERE h.可借車 <= ?)   AS 空車站次,
+               round(空車站次 / 站次, 4)                AS 空車比例,
                any_value(a.全縣市比例)                  AS 全縣市比例
         FROM 歷史 h
         JOIN 全縣市 a ON hour(h.抓取時間) = a.小時
@@ -100,7 +107,7 @@ def 鄉鎮小時(鄉鎮):
         GROUP BY ALL
         ORDER BY 小時
         """,
-        [鄉鎮],
+        [門檻, 門檻, 鄉鎮],
     )
 
 
